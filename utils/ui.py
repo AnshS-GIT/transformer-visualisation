@@ -14,27 +14,33 @@ import plotly.graph_objects as go
 import streamlit as st
 from sklearn.decomposition import PCA
 
-from transformer_studio.attention import single_head_self_attention
-from transformer_studio.encoder_block import forward_encoder_block
-from transformer_studio.layer_evolution import (
+from utils.attention import single_head_self_attention
+from utils.ffn import forward_encoder_block
+from utils.layer_evolution import (
     layer_cosine_similarity_matrix,
     mean_token_norm_per_layer,
     simulate_layer_stack,
 )
-from transformer_studio.multihead_attention import (
+from utils.multihead import (
     mean_pairwise_attention_diversity,
     multi_head_self_attention,
 )
-from transformer_studio.embeddings import (
+from utils.embeddings import (
     sinusoidal_positional_encoding,
     token_embeddings_from_ids,
 )
-from transformer_studio.preprocessing import (
+from utils.preprocessing import (
     TokenizationMode,
     build_vocab_and_ids,
     clean_text,
     token_frequencies,
     tokenize,
+)
+from utils.explainability import (
+    compute_token_importance,
+    compute_strongest_relationships,
+    compute_attention_entropy,
+    export_insights_csv,
 )
 
 
@@ -1334,9 +1340,134 @@ def render_layer_evolution_tab(config: dict[str, Any]) -> None:
 
 
 def render_explainability_tab() -> None:
-    future = (
-        "The explainability playground will connect attention patterns, attribution-style "
-        "views, and token-level hypotheses.\n\n"
-        "Interactive what-if controls will support teaching and model introspection."
-    )
-    _render_tab_shell("Explainability", future)
+    st.subheader("Explainability Playground")
+    
+    tokens = st.session_state.get("tokens")
+    attention_weights = st.session_state.get("attention_weights")
+    multihead_weights = st.session_state.get("multihead_weights")
+    layer_outputs_history = st.session_state.get("layer_outputs_history")
+    final_output = st.session_state.get("final_encoder_output")
+
+    if tokens is None or attention_weights is None or layer_outputs_history is None or final_output is None:
+        st.warning("Data missing. Please run through the earlier tabs to generate tokens, attention weights, and layer outputs.")
+        return
+
+    st.success("Transformer pipeline fully simulated successfully!")
+    if "balloons_shown" not in st.session_state:
+        st.balloons()
+        st.session_state.balloons_shown = True
+
+    # --- Section 1: Token Importance Ranking ---
+    st.markdown("### Most Influential Tokens")
+    importance_df = compute_token_importance(tokens, attention_weights)
+    
+    col1, col2 = st.columns([1, 2])
+    with col1:
+        st.dataframe(importance_df, use_container_width=True, hide_index=True)
+    with col2:
+        top_token = importance_df.iloc[0]["token"]
+        top_score = importance_df.iloc[0]["importance_score"]
+        st.metric("Top Token", top_token, f"{top_score:.3f} importance")
+        
+        fig1 = go.Figure(go.Bar(
+            x=importance_df["importance_score"],
+            y=importance_df["token"],
+            orientation='h',
+            marker_color='#4c78a8'
+        ))
+        fig1.update_layout(title="Token Importance Score", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0), yaxis=dict(autorange="reversed"))
+        st.plotly_chart(fig1, use_container_width=True)
+    st.divider()
+
+    # --- Section 2: Strongest Token Relationships ---
+    st.markdown("### Strongest Token Relationships")
+    relations_df = compute_strongest_relationships(tokens, attention_weights)
+    
+    col1, col2 = st.columns([1, 2])
+    with col1:
+        st.dataframe(relations_df[["source", "target", "weight"]], use_container_width=True, hide_index=True)
+    with col2:
+        if not relations_df.empty:
+            G = nx.DiGraph()
+            seq_len = len(tokens)
+            for i in range(seq_len):
+                G.add_node(i, label=tokens[i])
+            for _, row in relations_df.iterrows():
+                G.add_edge(row["source_idx"], row["target_idx"], weight=row["weight"])
+            
+            fig_g, ax_g = plt.subplots(figsize=(6, 4))
+            pos = nx.spring_layout(G, seed=42)
+            nx.draw_networkx_nodes(G, pos, node_color="#6baed6", node_size=1000, edgecolors="#2171b5", ax=ax_g)
+            edgelist = list(G.edges())
+            edge_w = [G[u][v]["weight"] * 5 for u, v in edgelist]
+            nx.draw_networkx_edges(G, pos, edgelist=edgelist, width=edge_w, edge_color="#3182bd", alpha=0.7, arrows=True, arrowsize=15, connectionstyle="arc3,rad=0.1", ax=ax_g)
+            labels = {i: tokens[i] for i in G.nodes()}
+            nx.draw_networkx_labels(G, pos, labels=labels, font_size=10, ax=ax_g)
+            ax_g.axis("off")
+            st.pyplot(fig_g, use_container_width=True)
+            plt.close(fig_g)
+    st.divider()
+
+    # --- Section 3: Attention Concentration ---
+    st.markdown("### Attention Concentration by Token")
+    entropy_df = compute_attention_entropy(tokens, attention_weights)
+    
+    col1, col2 = st.columns([1, 2])
+    with col1:
+        st.dataframe(entropy_df, use_container_width=True, hide_index=True)
+        focused_token = entropy_df.loc[entropy_df["entropy"].idxmin()]["token"]
+        st.metric("Most Focused Token (Lowest Entropy)", focused_token)
+    with col2:
+        fig3 = go.Figure(go.Bar(x=entropy_df["token"], y=entropy_df["entropy"], marker_color='#f58518'))
+        fig3.update_layout(title="Entropy of Attention (Lower = Focused, Higher = Broad)", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+        st.plotly_chart(fig3, use_container_width=True)
+    st.divider()
+
+    # --- Section 4: Contextual Meaning Shift ---
+    st.markdown("### Contextual Meaning Shift")
+    st.caption("Enter two sentences with a shared word to see how its representation shifts due to context.")
+    s_a = st.text_input("Sentence A", "The bank of the river.")
+    s_b = st.text_input("Sentence B", "I need to deposit money in the bank.")
+    
+    if s_a and s_b:
+        clean_a = clean_text(s_a)
+        clean_b = clean_text(s_b)
+        tok_a = tokenize(clean_a, TokenizationMode("Word"))
+        tok_b = tokenize(clean_b, TokenizationMode("Word"))
+        shared = set(tok_a).intersection(set(tok_b))
+        
+        st.write(f"**Shared tokens:** {', '.join(shared) if shared else 'None'}")
+        
+        st.info("In Transformers, tokens do not have a static representation. The token's embedding is updated layer-by-layer based on attention to other tokens in the sequence. Even if the same word appears, its final representation is entirely context-dependent.")
+    st.divider()
+
+    # --- Section 5: Layer Influence Explorer ---
+    st.markdown("### Selected Layer Representation")
+    num_layers = len(layer_outputs_history)
+    layer_idx = st.slider("Select Layer", min_value=1, max_value=num_layers, value=num_layers)
+    selected_layer = layer_outputs_history[layer_idx - 1]
+    
+    dim_labels = [f"d{i}" for i in range(selected_layer.shape[1])]
+    tok_labels = [f"{i}: {t}" for i, t in enumerate(tokens[:selected_layer.shape[0]])]
+    
+    fig_layer = go.Figure(data=go.Heatmap(z=selected_layer, x=dim_labels, y=tok_labels, colorscale="Viridis"))
+    fig_layer.update_layout(title=f"Layer {layer_idx} Representations", template="plotly_white", height=300, yaxis=dict(autorange="reversed"))
+    st.plotly_chart(fig_layer, use_container_width=True)
+    
+    final_rep = final_output
+    # Compute row-wise cosine similarity to final representation
+    norm_sel = np.linalg.norm(selected_layer, axis=1, keepdims=True)
+    norm_final = np.linalg.norm(final_rep, axis=1, keepdims=True)
+    cos_sim = np.sum(selected_layer * final_rep, axis=1, keepdims=True) / (norm_sel * norm_final + 1e-9)
+    
+    sim_df = pd.DataFrame({"token": tokens[:selected_layer.shape[0]], "cos_sim_to_final": cos_sim.flatten()})
+    st.write(f"Cosine Similarity of Layer {layer_idx} tokens to Final Output:")
+    st.dataframe(sim_df.T, use_container_width=True)
+    st.divider()
+
+    # --- Section 6: Export Insights ---
+    st.markdown("### Export Insights")
+    csv_data = export_insights_csv(importance_df, relations_df, entropy_df)
+    st.download_button("Download Explainability Report CSV", data=csv_data, file_name="transformer_explainability_report.csv", mime="text/csv")
+    
+    st.success("You can now inspect how transformers build meaning, distribute focus, and refine token representations across layers.\n\n**Use this playground to understand why transformers are powerful for language understanding.**")

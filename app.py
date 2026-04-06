@@ -9,10 +9,10 @@ from __future__ import annotations
 import streamlit as st
 
 # Load and verify core dependencies for future visualization phases
-import transformer_studio.imports as _studio_imports  # noqa: F401
+import utils.imports as _studio_imports  # noqa: F401
 
-from transformer_studio.state import init_session_state
-from transformer_studio.ui import (
+from utils.state import init_session_state
+from utils.ui import (
     render_attention_tab,
     render_embedding_tab,
     render_explainability_tab,
